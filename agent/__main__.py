@@ -5,7 +5,6 @@ import uuid
 import re
 from pathlib import Path
 from datetime import datetime, timezone, date
-
 import requests
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -119,7 +118,7 @@ tools = [
 ]
 
 # Run the AI agent
-
+MAX_STEPS = 10
 
 def main():
 
@@ -146,103 +145,137 @@ def main():
     Never invent calendar appointments.
 
     If no calendar data is available, explain this to the user.
-    Answer in the same language as the user.
     """
 
     try:
-        # First model call: The model decides to use the tool
-        start = datetime.now(timezone.utc)
-
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_task}
-            ],
-            tools=tools,
-        )
-
-        model_duration = (
-            datetime.now(timezone.utc) - start
-        ).total_seconds() * 1000
-
-        message = response.choices[0].message
-
-        if not message.tool_calls:
-            raise RuntimeError("The model did not call the calendar tool.")
-
-        # Add the model's tool call to the conversation
         messages = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_task},
-            message
+            {"role": "user", "content": user_task}
         ]
 
-        # Execute the requested tool
-        for tool_call in message.tool_calls:
+        # Agent Loop
+        for step in range(1, MAX_STEPS + 1):
 
-            if tool_call.function.name != "get_calendar":
-                raise RuntimeError("Unknown tool requested.")
+            # 1. Ask the model what to do next
+            start = datetime.now(timezone.utc)
 
-            arguments = json.loads(tool_call.function.arguments)
-
-            write_log(
-                event="tool_call",
-                tool="get_calendar",
-                args=arguments,
-                ok=True,
-                duration_ms=model_duration
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools
             )
 
-            tool_start = datetime.now(timezone.utc)
-
-            result = get_calendar(arguments["date"])
-
-            tool_duration = (
-                datetime.now(timezone.utc) - tool_start
+            model_duration = (
+                datetime.now(timezone.utc) - start
             ).total_seconds() * 1000
 
-            write_log(
-                event="tool_result",
-                tool="get_calendar",
-                args=result,
-                ok="error" not in result,
-                duration_ms=tool_duration
-            )
+            message = response.choices[0].message
 
-            # Send the tool result back to the model
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": json.dumps(
-                    result,
-                    ensure_ascii=False
+            # 2. Check if the model wants to use a tool
+            if not message.tool_calls:
+
+                # The agent is finished
+                answer = message.content or ""
+
+                write_log(
+                    event="final",
+                    args={
+                        "answer": answer,
+                        "steps": step
+                    },
+                    ok=True,
+                    duration_ms=model_duration
                 )
-            })
 
-        # Second model call: Generate the final answer
-        start = datetime.now(timezone.utc)
+                print(answer)
+                return 0
 
-        final_response = client.chat.completions.create(
-            model=model,
-            messages=messages
-        )
+            # 3. Add the model response to the conversation
+            messages.append(message)
 
-        final_duration = (
-            datetime.now(timezone.utc) - start
-        ).total_seconds() * 1000
+            # 4. Execute all requested tools
+            for tool_call in message.tool_calls:
 
-        answer = final_response.choices[0].message.content
+                tool_name = tool_call.function.name
+                tool_start = datetime.now(timezone.utc)
 
+                try:
+                    arguments = json.loads(
+                        tool_call.function.arguments
+                    )
+
+                    write_log(
+                        event="tool_call",
+                        tool=tool_name,
+                        args=arguments,
+                        ok=True,
+                        duration_ms=model_duration
+                    )
+
+                    if tool_name == "get_calendar":
+                        result = get_calendar(arguments["date"])
+                    else:
+                        raise ValueError(
+                            f"Unknown tool: {tool_name}"
+                        )
+
+                    tool_ok = "error" not in result
+
+                except Exception as tool_error:
+
+                    # A failed tool must not abort the whole run
+                    result = {
+                        "error": str(tool_error)
+                    }
+
+                    tool_ok = False
+
+                    write_log(
+                        event="tool_call",
+                        tool=tool_name,
+                        args={"error": str(tool_error)},
+                        ok=False
+                    )
+
+                tool_duration = (
+                    datetime.now(timezone.utc) - tool_start
+                ).total_seconds() * 1000
+
+                # 5. Log the tool result
+                write_log(
+                    event="tool_result",
+                    tool=tool_name,
+                    args=result,
+                    ok=tool_ok,
+                    duration_ms=tool_duration
+                )
+
+                # 6. Send the result back to the model
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps(
+                        result,
+                        ensure_ascii=False
+                    )
+                })
+
+        # 7. The step limit was reached
         write_log(
-            event="final",
-            args={"answer": answer},
-            ok=True,
-            duration_ms=final_duration
+            event="error",
+            args={
+                "error": "Maximum number of steps reached.",
+                "max_steps": MAX_STEPS
+            },
+            ok=False
         )
 
-        print(answer)
-        return 0
+        print(
+            "Error: Maximum number of steps reached.",
+            file=sys.stderr
+        )
+
+        return 1
 
     except Exception as error:
 
