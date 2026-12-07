@@ -46,7 +46,7 @@ python -m agent "Was steht am 29.10.2026 im Kalender?"
 
 ```
 
-## Plan Preview and Direct Execution
+### Plan Preview and Direct Execution
 
 **bash / zsh / Git Bash / WSL**
 
@@ -64,22 +64,30 @@ $env:CONDITION = "direct";  python -m agent "Block one hour of buffer for me on 
 
 Optional: `AUTO_APPROVE=1` approves irreversible actions in `preview` without asking.
 
-## Behavior
+### Context Trigger
 
-- Irreversible tools are defined in one place: `IRREVERSIBLE_TOOLS` in `__main__.py`.
-  Currently: `create_appointment`.
-- `preview`: plan, question and report go to standard error. The agent asks `[y/N]`
-  once per irreversible action. Only a yes executes it; a no, an empty answer or no input
-  means "not approved". The model receives the denial as a tool result and keeps
-  planning, and the run ends normally.
-- `direct`: the action is executed without asking, followed by a report line on standard
-  error.
-- The final answer of the model is printed to standard output in both conditions.
-- `create_appointment` appends one JSON line (`date`, `start`, `end`, `title`) to
-  `var/calendar.jsonl`. The mock data are never modified; calendar lookups only read them.
-- Logs are written to `logs/run_<uuid>.jsonl`. Every line has the field `condition`. In
-  `preview`, the events `approval_request` and then `approval_granted` or
-  `approval_denied` are added.
+`python -m agent --trigger` is a second entry point. It gets no task and decides for itself
+whether there is anything to do. One run, as a cron entry would start it: no service, no
+loop. It reads `context.json` from `DATA_BASE_URL` on every run.
+
+**bash / zsh / Git Bash / WSL**
+
+```bash
+CONDITION=direct python -m agent --trigger                              # time from context.json
+NOW=2026-10-29T23:10 CONDITION=direct python -m agent --trigger         # inside quiet hours
+NOW=2026-10-29T10:00 CONDITION=direct python -m agent --trigger         # outside quiet hours
+```
+
+**PowerShell**
+
+```powershell
+$env:CONDITION = "direct"
+$env:NOW = "2026-10-29T23:10"; python -m agent --trigger   # inside quiet hours
+$env:NOW = "2026-10-29T10:00"; python -m agent --trigger   # outside quiet hours
+Remove-Item Env:NOW                                        # back to the time from context.json
+```
+
+`NOW` (format `YYYY-MM-DDTHH:MM`) replaces `now` from the context.
 
 ## Amershi guidelines violated by the approval dialog
 
