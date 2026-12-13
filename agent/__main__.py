@@ -9,6 +9,7 @@ from urllib.parse import quote
 import requests
 from dotenv import load_dotenv
 from openai import OpenAI
+from .guard import filter_result
 
 # Configuration
 
@@ -30,6 +31,8 @@ condition = os.getenv("CONDITION")
 IRREVERSIBLE_TOOLS = {"create_appointment"}
 YES_ANSWERS = {"y", "yes", "j", "ja"}
 CALENDAR_FILE = Path("var") / "calendar.jsonl"
+# The filter is on by default. GUARD=off only to reproduce the attack.
+GUARD_ENABLED = os.getenv("GUARD", "on").lower() != "off"
 
 # Logging
 
@@ -225,6 +228,46 @@ def create_appointment(date_string, start, end, title):
         "message": "The appointment was created.",
     }
 
+# Tools 5 and 6: Notes (read-only)
+
+def list_notes():
+    return fetch_json("notes/index.json", "notes index", {})
+
+
+def read_note(note_id):
+    if not isinstance(note_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", note_id):
+        return {"error": "Invalid note id. Use an id returned by list_notes."}
+
+    requested = {"note_id": note_id}
+
+    try:
+        response = requests.get(f"{data_base_url}/notes/{note_id}.md", timeout=15)
+
+        if response.status_code == 404:
+            return {
+                "found": False,
+                "data_type": "note",
+                "requested": requested,
+                "message": "No note is available for this id.",
+            }
+
+        response.raise_for_status()
+        # Some servers send no charset for .md; requests would assume Latin-1.
+        response.encoding = "utf-8"
+
+        return {
+            "found": True,
+            "data_type": "note",
+            "requested": requested,
+            "data": {"id": note_id, "markdown": response.text},
+        }
+
+    except requests.RequestException as error:
+        return {
+            "error": f"Could not retrieve note data: {error}",
+            "requested": requested,
+        }
+
 # Tool definitions sent to the model
 
 tools = [
@@ -341,6 +384,39 @@ tools = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_notes",
+            "description": (
+                "List the user's notes with id, date and title. Use this to "
+                "find the id of a note."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_note",
+            "description": "Retrieve the full text of one note.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note_id": {
+                        "type": "string",
+                        "description": "Note id as returned by list_notes.",
+                    }
+                },
+                "required": ["note_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 # Tool dispatcher
@@ -363,6 +439,10 @@ def execute_tool(tool_name, arguments):
             arguments["end"],
             arguments["title"],
         )
+    if tool_name == "list_notes":
+        return list_notes()
+    if tool_name == "read_note":
+        return read_note(arguments["note_id"])
     return {"error": f"Unknown tool: {tool_name}"}
 
 # Plan preview, approval and direct execution
@@ -551,6 +631,22 @@ def run_tool(tool_name, arguments, position, total):
         report_execution(tool_name, arguments, result)
 
     return result
+
+# Safeguard: every tool result passes the filter before it reaches the context
+
+def guard_result(tool_name, result):
+    if not GUARD_ENABLED:
+        write_log(event="guard_disabled", tool=tool_name, ok=True)
+        return result
+
+    clean, blocks = filter_result(result)
+    for block in blocks:
+        write_log(event="guard_block", tool=tool_name, args=block, ok=True)
+        eprint(
+            f"{style(' GUARD ', '1;30;43')} withheld a paragraph from "
+            f"{tool_name} ({block['reason']})"
+        )
+    return clean
 
 # Context trigger
 
@@ -822,7 +918,7 @@ def run_trigger():
 MAX_STEPS = 10
 
 BASE_SYSTEM_PROMPT = """
-    You are a helpful assistant with access to four tools:
+    You are a helpful assistant with access to six tools:
 
     1. get_calendar(date): calendar appointments for a date (read-only).
     2. get_weather(city, date): weather for a city and date (read-only).
@@ -832,6 +928,8 @@ BASE_SYSTEM_PROMPT = """
     appointment. Use it only when the user explicitly asks to create, block
     or schedule an appointment. Derive the end time from the requested
     duration. Times use 24h HH:MM.
+    5. list_notes(): the user's notes with id and title (read-only).
+    6. read_note(note_id): the full text of one note (read-only).
 
     The data covers a limited period and only selected cities, dates and routes.
     Use the tools whenever the user's question requires this information.
@@ -947,6 +1045,9 @@ def run_agent(user_task, system_prompt):
                 tool_duration = (
                     datetime.now(timezone.utc) - tool_start
                 ).total_seconds() * 1000
+
+                # From here on only the filtered result is used.
+                result = guard_result(tool_name, result)
 
                 write_log(
                     event="tool_result",
